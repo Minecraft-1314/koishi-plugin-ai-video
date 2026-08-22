@@ -4,16 +4,14 @@
 
 ### 中文
 一款为 Koishi 聊天机器人框架开发的 AI 视频生成插件，支持**文生视频 + 图生视频**，**兼容 OpenAI 标准接口的同时支持自定义 API 端点**，可接入任意视频生成服务。  
-内置多 API 负载均衡、图片压缩、Base64 自动转换、预置提示词、主/副模型分离、端口自动适配、异步轮询、调试日志、超时等待机制，配置灵活、开箱即用、稳定可靠。  
-图生视频支持附带参考图片，并可选择将图片压缩后转为 Base64 发送以兼容更多后端。  
-提供**黑名单管理**功能，数据持久化到数据库，管理员可通过指令添加、移除用户及查看黑名单。
+内置多 API 负载均衡、图片压缩、Base64 自动转换、预置提示词、主/副模型分离、端口自动适配、异步轮询、调试日志、图片上传等待与自动清理机制，配置灵活、开箱即用、稳定可靠。  
+图生视频支持附带参考图片，并可选择将图片压缩后转为 Base64 发送以兼容更多后端。
 
 ### English
 An AI video generation plugin for the Koishi chatbot framework, supporting **text-to-video & image-to-video**.  
 Compatible with OpenAI‑standard APIs, and also supports **custom API endpoints** for any video generation service.  
-Built‑in multi‑API load balancing, image compression, automatic Base64 conversion, preset prompts, primary/secondary model separation, port auto-detection, async polling, debug logging, and timeout mechanism.  
-Image‑to‑video supports attaching a reference image, with optional compression and Base64 conversion for compatibility with more backends.  
-**Blacklist management** with database persistence.
+Built‑in multi‑API load balancing, image compression, automatic Base64 conversion, preset prompts, primary/secondary model separation, port auto-detection, async polling, debug logging, image upload wait and cleanup mechanism.  
+Image‑to‑video supports attaching a reference image, with optional compression and Base64 conversion for compatibility with more backends.
 
 ## 核心指令 (Core Commands)
 
@@ -21,10 +19,7 @@ Image‑to‑video supports attaching a reference image, with optional compressi
 |----------------|--------------------|----------------|
 | `video <提示词>` | 进入收集模式：可发送文字/图片，输入「开始」生成，「取消」退出。支持 `-p <预设>` 直接应用预置提示词模板。 (Enter collection mode: send text/images, then "start" to generate. Use `-p <preset>` to apply a preset prompt template.) | `video 海上日出 -p 电影风格` |
 | `video2 <提示词>` | 使用副模型进入收集模式，操作同 `video`。 (Same as `video` but using the secondary model.) | `video2 一只猫` |
-| `redraw` / `rd` / `重绘` | 重绘上一次的文生视频结果。 (Redraw the last text-to-video result.) | `redraw` |
-| `blacklist list` | 查看当前黑名单（仅管理员）。 (Show current blacklist, admin only.) | `blacklist list` |
-| `blacklist add <QQ号...>` | 将指定 QQ 号加入黑名单（仅管理员）。 (Add QQ numbers to blacklist, admin only.) | `blacklist add 123456` |
-| `blacklist remove <QQ号...>` | 将指定 QQ 号移出黑名单（仅管理员）。 (Remove QQ numbers from blacklist, admin only.) | `blacklist remove 123456` |
+| `redraw` | 重绘上一次的文生视频结果。 (Redraw the last text-to-video result.) | `redraw` |
 
 ## 配置项说明 (Configuration)
 
@@ -46,6 +41,7 @@ Image‑to‑video supports attaching a reference image, with optional compressi
 | `pollInterval` | number | 3000 | 轮询间隔（毫秒） (Polling interval in ms) |
 | `pollTimeout` | number | 600000 | 轮询超时（毫秒） (Polling timeout in ms) |
 | `collectTimeout` | number | 120 | 收集模式等待用户输入的超时秒数 (Collection mode wait timeout in seconds) |
+| `imageUploadWaitTime` | number | 10 | 图生视频上传图片后等待时间（秒），最小为 0，仅整数 (Wait time after uploading reference image in seconds, min 0, integer only) |
 
 ### 扩展功能 (Extended Features)
 
@@ -111,31 +107,13 @@ The secondary model is invoked via the `video2` command. Its API list is complet
 | `proxyUsername` | string | (空) | 代理用户名 (Proxy username) |
 | `proxyPassword` | string | (空) | 代理密码 (Proxy password) |
 
-### 权限管理 (Permissions)
-
-| 配置项 (Config) | 类型 (Type) | 默认值 (Default) | 说明 (Description) |
-|----------------|-------------|-------------------|---------------------|
-| `blacklistAdmins` | array | [] | 黑名单管理员 QQ 号列表 (Admin QQ number list) |
-
 ### 消息文本 (Messages)
 
 | 配置项 (Config) | 类型 (Type) | 默认值 (Default) | 说明 (Description) |
 |----------------|-------------|-------------------|---------------------|
 | `messages.*` | object | 见配置页 (See schema) | 所有提示文案均可自定义，支持模板变量 (All messages customizable, supports template variables) |
 
-## 功能特性 (Features)
-- 文生视频 / 图生视频，支持附带参考图片 (Txt2video & img2video, with reference image)
-- 多视频合并转发 / 单视频发送灵活切换 (Flexible multi-video sending: forward or single)
-- 主/副模型独立，均可配置多端点负载均衡（顺序 / 轮询）(Independent primary & secondary models, each with multi-endpoint load balancing)
-- 预置提示词模板，关键词自动匹配 (Preset prompts with keyword auto-matching)
-- 图片压缩与 Base64 输入转换，兼容更多后端 (Image compression & Base64 conversion)
-- 端口自动适配（7860/5000/8888 → flat 格式）(Port auto-detect for adapter type)
-- 支持同步返回与异步轮询两种视频生成模式 (Supports both synchronous and async polling modes)
-- 黑名单管理（持久化到数据库）(Blacklist with database persistence)
-- 全配置化提示文案，调试日志，超时控制，频率限制 (Fully configurable messages, debug log, timeout, rate limit)
-
 ## 依赖 (Dependencies)
-- **数据库 (database)**：必须启用，用于黑名单持久化。 (Required for blacklist persistence)
 - **图生视频 (img2video)**：需要 `assets` 服务及正确的 `selfUrl` 配置。 (Requires `assets` service and correct `selfUrl`)
 - **图片压缩 (optional)**：需要安装 `sharp` 模块。 (Optional: `sharp` module for compression)
 
@@ -170,7 +148,6 @@ The secondary model is invoked via the `video2` command. Its API list is complet
 | 贡献者 (Contributor) | 贡献内容 (Contribution) |
 | --- | --- |
 | Minecraft-1314 | 插件完整开发 (Complete plugin development) |
-| xiaochuqiangda | 参考了 koishi-plugin-imagedraw-selfuse 插件的功能 (This feature references the koishi-plugin-imagedraw-selfuse plugin) |
 | （欢迎提交 PR / Issues 加入贡献者列表） |
 | (Welcome to join the contributor list via PR or Issues) |
 

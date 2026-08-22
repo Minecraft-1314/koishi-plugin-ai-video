@@ -6,7 +6,7 @@ import path from 'path'
 
 export const name = 'ai-video'
 export const inject = {
-  required: ['console', 'i18n', 'database'],
+  required: ['console', 'i18n'],
   optional: ['assets'],
 }
 
@@ -118,6 +118,7 @@ export const Config = Schema.intersect([
     pollInterval: Schema.number().default(3000).description('轮询间隔（毫秒）'),
     pollTimeout: Schema.number().default(600000).description('轮询超时（毫秒）'),
     collectTimeout: Schema.number().default(120).description('收集模式超时（秒）'),
+    imageUploadWaitTime: Schema.number().min(0).step(1).default(10).description('图片上传后等待时间（秒，最小为0）'),
   }).description('基本设置'),
 
   Schema.object({
@@ -165,14 +166,11 @@ export const Config = Schema.intersect([
   }).description('代理设置'),
 
   Schema.object({
-    blacklistAdmins: Schema.array(String).default([]).description('管理员QQ号'),
-  }).description('权限管理'),
-
-  Schema.object({
     messages: Schema.object({
       generating: Schema.string().default('视频生成中，请耐心等待...').description('生成中提示'),
-      enterCollect: Schema.string().default('已进入收集模式，请继续发送图片/文字。发送「开始」触发生成，发送「取消」退出。当前已收集: 0 张图片, 0 段文字').description('进入收集模式提示'),
+      enterCollect: Schema.string().default('已进入收集模式，请继续发送图片/文字。发送「开始」触发生成，发送「取消」退出。当前已收集: 0 张图片, 0 段文字。发送「预览」查看当前内容').description('进入收集模式提示'),
       collectUpdate: Schema.string().default('当前已收集: {images} 张图片, 文字已更新').description('收集更新提示'),
+      imageUpdate: Schema.string().default('当前已收集: {images} 张图片').description('图片更新提示'),
       collectTimeout: Schema.string().default('收集超时，已自动退出').description('收集超时提示'),
       empty: Schema.string().default('[提示] 请输入提示词或上传图片').description('空输入提示'),
       noApi: Schema.string().default('[提示] 未配置可用API').description('无API提示'),
@@ -183,37 +181,22 @@ export const Config = Schema.intersect([
       img2videoDisabled: Schema.string().default('[提示] 图生视频功能未启用').description('图生视频禁用提示'),
       rateLimit: Schema.string().default('[提示] 调用次数已达上限').description('频率限制提示'),
       needAssets: Schema.string().default('[提示] 图生视频需要正确配置 assets 服务').description('需要Assets提示'),
-      blacklisted: Schema.string().default('[提示] 你已被加入黑名单').description('黑名单提示'),
-      noPermission: Schema.string().default('[提示] 无权限管理黑名单').description('无权限提示'),
-      blacklistAddSuccess: Schema.string().default('已将 {targets} 加入黑名单').description('添加黑名单成功提示'),
-      blacklistRemoveSuccess: Schema.string().default('已将 {targets} 移出黑名单').description('移除黑名单成功提示'),
-      blacklistAddFail: Schema.string().default('{targets} 已在黑名单或无效').description('添加黑名单失败提示'),
-      blacklistRemoveFail: Schema.string().default('{targets} 不在黑名单').description('移除黑名单失败提示'),
-      invalidUserId: Schema.string().default('无效QQ号：{targets}').description('无效用户ID提示'),
-      blacklistListEmpty: Schema.string().default('黑名单为空').description('黑名单为空提示'),
-      blacklistListTitle: Schema.string().default('当前黑名单：').description('黑名单标题提示'),
       noLastTask: Schema.string().default('没有上一次记录，无法重绘').description('无上一次任务提示'),
       redrawing: Schema.string().default('正在重绘上一次文生视频...').description('重绘中文生视频提示'),
       redrawImg2Video: Schema.string().default('[提示] 重绘仅支持文生视频').description('重绘图生视频提示'),
       cancelCollect: Schema.string().default('已取消收集模式').description('取消收集提示'),
       pollWaiting: Schema.string().default('视频生成中（异步轮询），请稍后...').description('轮询等待提示'),
+      preview: Schema.string().default('当前提示词：{prompt}\n当前图片数量：{images}').description('预览信息'),
     }).description('消息文本'),
   }).description('消息文本'),
 ])
-
-declare module 'koishi' {
-  interface Tables {
-    ai_video_blacklist: AIVideoBlacklist
-  }
-}
-
-interface AIVideoBlacklist { id: string; createdAt: Date }
 
 interface CollectSession {
   prompt: string
   imageUrl: string
   timer: NodeJS.Timeout
   presetName?: string
+  secondary: boolean
 }
 
 interface LastTask {
@@ -254,8 +237,6 @@ export async function apply(ctx: any, cfg: Infer<typeof Config>) {
   let primaryRoundRobinIdx = 0
   let secondaryRoundRobinIdx = 0
   const apiCallTimestamps: number[] = []
-
-  ctx.model.extend('ai_video_blacklist', { id: 'string', createdAt: 'date' }, { primary: 'id' })
 
   ctx.on('dispose', () => {
     for (const [, s] of collectSessions) clearTimeout(s.timer)
@@ -425,7 +406,7 @@ export async function apply(ctx: any, cfg: Infer<typeof Config>) {
     const mode = cfg.videoSendMode
     if (mode === 'url') await safeSend(session, url)
     else {
-      try { await safeSend(session, segment.video(url)) } catch { }
+      try { await safeSend(session, segment('video', { src: url })) } catch { }
       if (mode === 'both') await safeSend(session, url)
     }
   }
@@ -457,6 +438,61 @@ export async function apply(ctx: any, cfg: Infer<typeof Config>) {
     return prompt
   }
 
+  function sanitizePrompt(prompt: string): string {
+    return prompt
+      .replace(/https?:\/\/[^\s]+/g, '')
+      .replace(/\[CQ:[^\]]+\]/g, '')
+      .replace(/<img[^>]*>/g, '')
+      .trim()
+  }
+
+  function extractFileNameFromUrl(url: string): string | null {
+    try {
+      const parsed = new URL(url)
+      const parts = parsed.pathname.split('/')
+      return parts[parts.length - 1] || null
+    } catch {
+      return null
+    }
+  }
+
+  async function cleanupUploadedImages(urls: string[]) {
+    const assets = (ctx as any).assets
+    if (!assets) return
+    for (const url of urls) {
+      if (!/^https?:\/\//.test(url)) continue
+      let deleted = false
+      if (typeof assets.remove === 'function') {
+        try {
+          await assets.remove(url)
+          deleted = true
+        } catch (e) {
+          logger.warn('assets.remove(url) 删除失败，尝试其他方式', url, e)
+        }
+      }
+      if (!deleted && typeof assets.remove === 'function') {
+        const fileName = extractFileNameFromUrl(url)
+        if (fileName) {
+          try {
+            await assets.remove(fileName)
+            deleted = true
+          } catch (e) {
+            logger.warn('assets.remove(fileName) 删除失败', fileName, e)
+          }
+        }
+      }
+      if (!deleted && typeof assets.delete === 'function') {
+        try {
+          await assets.delete(url)
+          deleted = true
+        } catch (e) {
+          logger.warn('assets.delete(url) 删除失败', url, e)
+        }
+      }
+      if (!deleted) logger.warn('未能删除临时图片，请手动清理', url)
+    }
+  }
+
   async function customGenerateVideo(
     session: any,
     api: ParsedApi,
@@ -470,9 +506,21 @@ export async function apply(ctx: any, cfg: Infer<typeof Config>) {
     const resolution = api.videoResolution || cfg.videoResolution || '1024x576'
     const promptTemplate = isImg2Video ? api.img2videoPrompt : api.txt2videoPrompt
 
-    let processedPrompt = applyPresetPrompts(prompt, presetName)
+    let processedPrompt = applyPresetPrompts(sanitizePrompt(prompt), presetName)
     let finalPrompt = processedPrompt
     if (promptTemplate) finalPrompt = promptTemplate.replace('{prompt}', processedPrompt).replace('{url}', imageUrl)
+
+    let imageData: string | null = null
+    if (isImg2Video) {
+      if (cfg.imageInputAsBase64 && imageUrl) {
+        imageData = await downloadAndCompress(imageUrl, cfg) || imageUrl
+      } else {
+        imageData = imageUrl
+      }
+      if (imageData) {
+        finalPrompt = finalPrompt ? `${finalPrompt} ${imageData}` : imageData
+      }
+    }
 
     const bodyTemplate = isImg2Video ? api.img2videoBody : api.txt2videoBody
     const vars: Record<string, any> = {
@@ -482,12 +530,7 @@ export async function apply(ctx: any, cfg: Infer<typeof Config>) {
       size: resolution,
     }
     if (isImg2Video) {
-      if (cfg.imageInputAsBase64 && imageUrl) {
-        const b64 = await downloadAndCompress(imageUrl, cfg)
-        vars.url = b64 || imageUrl
-      } else {
-        vars.url = imageUrl
-      }
+      vars.url = imageData || imageUrl
     }
 
     let body
@@ -530,6 +573,10 @@ export async function apply(ctx: any, cfg: Infer<typeof Config>) {
   }
 
   async function generateVideos(session: any, prompt: string, imageUrl: string, count: number, presetName?: string, secondary = false) {
+    if (imageUrl && cfg.imageUploadWaitTime > 0) {
+      await new Promise(resolve => setTimeout(resolve, cfg.imageUploadWaitTime * 1000))
+    }
+
     const videoUrls: string[] = []
     for (let i = 0; i < count; i++) {
       if (!checkRateLimit()) {
@@ -549,25 +596,26 @@ export async function apply(ctx: any, cfg: Infer<typeof Config>) {
 
     if (videoUrls.length === 0) {
       await safeSend(session, cfg.messages.fail + cfg.messages.noContent)
-      return
-    }
-
-    if (videoUrls.length === 1 || !cfg.enableForward) {
-      for (const url of videoUrls) {
-        await sendSingleVideo(session, url)
-      }
     } else {
-      const children = videoUrls.map(url => h('message', h.video(url)))
-      try {
-        await safeSend(session, h('message', { forward: true }, ...children))
-      } catch {
-        for (const url of videoUrls) await sendSingleVideo(session, url)
+      if (videoUrls.length === 1 || !cfg.enableForward) {
+        for (const url of videoUrls) {
+          await sendSingleVideo(session, url)
+        }
+      } else {
+        const children = videoUrls.map(url => h('message', {}, h('video', { src: url })))
+        try {
+          await safeSend(session, h('message', { forward: true }, ...children))
+        } catch {
+          for (const url of videoUrls) await sendSingleVideo(session, url)
+        }
       }
+
+      const userId = `${session.guildId || 'private'}-${session.userId}`
+      lastTaskMap.set(userId, { prompt, imageUrl, isImg2Video: !!imageUrl, model: 'multiple' })
     }
 
-    const userId = `${session.guildId || 'private'}-${session.userId}`
-    if (videoUrls.length > 0) {
-      lastTaskMap.set(userId, { prompt, imageUrl, isImg2Video: !!imageUrl, model: 'multiple' })
+    if (imageUrl) {
+      await cleanupUploadedImages([imageUrl])
     }
   }
 
@@ -575,19 +623,36 @@ export async function apply(ctx: any, cfg: Infer<typeof Config>) {
     return setTimeout(() => {
       collectSessions.delete(key)
       safeSend(session, cfg.messages.collectTimeout)
+      if (collect.imageUrl) cleanupUploadedImages([collect.imageUrl])
     }, cfg.collectTimeout * 1000)
+  }
+
+  function extractTextFromSession(session: any): string {
+    let text = ''
+    if (session.elements && Array.isArray(session.elements)) {
+      const textParts: string[] = []
+      for (const el of session.elements) {
+        if (el.type === 'text') {
+          textParts.push(el.attrs?.content || '')
+        }
+      }
+      text = textParts.join(' ').trim()
+    } else if (typeof session.content === 'string') {
+      text = session.content
+    }
+    return sanitizePrompt(text)
   }
 
   ctx.command('video [text]', 'AI视频生成（主模型）')
     .option('preset', '-p <preset:string>')
     .action(async ({ session, options }: any, text?: string) => {
       if (!session) return
-      if (await isBlacklisted(session.userId)) return safeSend(session, cfg.messages.blacklisted)
 
       const preset = options?.preset || undefined
       const hasImage = h.select(session.elements, 'img').length > 0
+      const prompt = extractTextFromSession(session)
 
-      if (preset && text) {
+      if (preset && prompt) {
         if (!cfg.enableTxt2Video && !hasImage) return safeSend(session, cfg.messages.txt2videoDisabled)
         if (hasImage && !cfg.enableImg2Video) return safeSend(session, cfg.messages.img2videoDisabled)
         let imageUrl = ''
@@ -598,7 +663,7 @@ export async function apply(ctx: any, cfg: Infer<typeof Config>) {
           try { const up = await assets.upload(img.attrs.src, 'ref_image.jpg'); if (/^https?:\/\//.test(up)) imageUrl = up } catch { }
         }
         await safeSend(session, cfg.messages.generating)
-        return generateVideos(session, text, imageUrl, cfg.maxVideos, preset, false)
+        return generateVideos(session, prompt, imageUrl, cfg.maxVideos, preset, false)
       }
 
       const key = `${session.guildId || 'private'}-${session.userId}`
@@ -614,7 +679,7 @@ export async function apply(ctx: any, cfg: Infer<typeof Config>) {
         try { const up = await assets.upload(img.attrs.src, 'ref_image.jpg'); if (/^https?:\/\//.test(up)) imageUrl = up } catch { }
       }
 
-      const collect: CollectSession = { prompt: text || '', imageUrl, timer: null as any, presetName: preset }
+      const collect: CollectSession = { prompt, imageUrl, timer: null as any, presetName: preset, secondary: false }
       collect.timer = startTimer(session, key, collect)
       collectSessions.set(key, collect)
       await safeSend(session, cfg.messages.enterCollect)
@@ -623,7 +688,6 @@ export async function apply(ctx: any, cfg: Infer<typeof Config>) {
   ctx.command('video2 [text]', '使用副模型生成视频')
     .action(async ({ session }: any, text?: string) => {
       if (!session) return
-      if (await isBlacklisted(session.userId)) return safeSend(session, cfg.messages.blacklisted)
 
       const key = `${session.guildId || 'private'}-${session.userId}`
       if (collectSessions.has(key)) return safeSend(session, '你已在收集模式中')
@@ -632,6 +696,7 @@ export async function apply(ctx: any, cfg: Infer<typeof Config>) {
       if (!hasImage && !cfg.enableTxt2Video) return safeSend(session, cfg.messages.txt2videoDisabled)
       if (hasImage && !cfg.enableImg2Video) return safeSend(session, cfg.messages.img2videoDisabled)
 
+      const prompt = extractTextFromSession(session)
       let imageUrl = ''
       if (hasImage) {
         const assets = (ctx as any).assets
@@ -640,7 +705,7 @@ export async function apply(ctx: any, cfg: Infer<typeof Config>) {
         try { const up = await assets.upload(img.attrs.src, 'ref_image.jpg'); if (/^https?:\/\//.test(up)) imageUrl = up } catch { }
       }
 
-      const collect: CollectSession = { prompt: text || '', imageUrl, timer: null as any }
+      const collect: CollectSession = { prompt, imageUrl, timer: null as any, secondary: true }
       collect.timer = startTimer(session, key, collect)
       collectSessions.set(key, collect)
       await safeSend(session, cfg.messages.enterCollect)
@@ -654,26 +719,31 @@ export async function apply(ctx: any, cfg: Infer<typeof Config>) {
     const collect = collectSessions.get(key)
     if (!collect) return
 
-    const text = (session.content || '').trim()
-    const imgs = h.select(session.elements, 'img')
+    const text = extractTextFromSession(session)
+    const elements = session.elements || []
+    const imgs = h.select(elements, 'img')
 
     if (text === '取消' || text === 'cancel') {
       clearTimeout(collect.timer)
       collectSessions.delete(key)
+      if (collect.imageUrl) await cleanupUploadedImages([collect.imageUrl])
       return safeSend(session, cfg.messages.cancelCollect)
     }
 
-    if (text === '开始' || text === 'start' || text === '生成') {
-      clearTimeout(collect.timer)
-      collectSessions.delete(key)
-      if (!collect.prompt && !collect.imageUrl) return safeSend(session, cfg.messages.empty)
-      if (!cfg.enableTxt2Video && !collect.imageUrl) return safeSend(session, cfg.messages.txt2videoDisabled)
-      if (!cfg.enableImg2Video && collect.imageUrl) return safeSend(session, cfg.messages.img2videoDisabled)
-
-      const isVideo2 = session.content?.startsWith('video2') ?? false
-      await safeSend(session, cfg.messages.generating)
-      return generateVideos(session, collect.prompt || '默认', collect.imageUrl, cfg.maxVideos, collect.presetName, isVideo2)
+    if (text === '预览' || text === '查看') {
+      const previewText = cfg.messages.preview
+        .replace('{prompt}', collect.prompt || '（空）')
+        .replace('{images}', collect.imageUrl ? '1' : '0')
+      const messageContent: any[] = [h('text', { content: previewText })]
+      if (collect.imageUrl) {
+        messageContent.push(h('img', { src: collect.imageUrl }))
+      }
+      await safeSend(session, h('message', {}, ...messageContent))
+      return
     }
+
+    let textUpdated = false
+    let imageUpdated = false
 
     if (imgs.length > 0 && !collect.imageUrl) {
       const assets = (ctx as any).assets
@@ -682,75 +752,46 @@ export async function apply(ctx: any, cfg: Infer<typeof Config>) {
         const up = await assets.upload(imgs[0].attrs.src, 'ref_image.jpg')
         if (/^https?:\/\//.test(up)) {
           collect.imageUrl = up
-          clearTimeout(collect.timer)
-          collect.timer = startTimer(session, key, collect)
-          await safeSend(session, cfg.messages.collectUpdate.replace('{images}', '1'))
+          imageUpdated = true
         }
       } catch { }
-      return
     }
 
-    if (text) {
+    const commandWords = new Set(['开始', 'start', '生成', '完成', 'done', 'video', 'video2', 'redraw'])
+    if (text && !commandWords.has(text)) {
       collect.prompt = collect.prompt ? collect.prompt + ' ' + text : text
+      textUpdated = true
+    }
+
+    if (textUpdated) {
       clearTimeout(collect.timer)
       collect.timer = startTimer(session, key, collect)
       await safeSend(session, cfg.messages.collectUpdate.replace('{images}', collect.imageUrl ? '1' : '0'))
+    } else if (imageUpdated) {
+      clearTimeout(collect.timer)
+      collect.timer = startTimer(session, key, collect)
+      await safeSend(session, cfg.messages.imageUpdate.replace('{images}', '1'))
+    }
+
+    if (text === '开始' || text === 'start' || text === '生成' || text === '完成' || text === 'done') {
+      clearTimeout(collect.timer)
+      collectSessions.delete(key)
+      if (!collect.prompt && !collect.imageUrl) return safeSend(session, cfg.messages.empty)
+      if (!cfg.enableTxt2Video && !collect.imageUrl) return safeSend(session, cfg.messages.txt2videoDisabled)
+      if (!cfg.enableImg2Video && collect.imageUrl) return safeSend(session, cfg.messages.img2videoDisabled)
+
+      await safeSend(session, cfg.messages.generating)
+      return generateVideos(session, collect.prompt || '默认', collect.imageUrl, cfg.maxVideos, collect.presetName, collect.secondary)
     }
   })
 
   ctx.command('redraw', '重绘上一次文生视频')
     .action(async ({ session }: any) => {
       if (!session) return
-      if (await isBlacklisted(session.userId)) return safeSend(session, cfg.messages.blacklisted)
       const last = lastTaskMap.get(`${session.guildId || 'private'}-${session.userId}`)
       if (!last) return safeSend(session, cfg.messages.noLastTask)
       if (last.isImg2Video) return safeSend(session, cfg.messages.redrawImg2Video)
       await safeSend(session, cfg.messages.redrawing)
       return generateVideos(session, last.prompt, '', cfg.maxVideos)
     })
-
-  function isValidQQ(id: string) { return /^\d{5,11}$/.test(id) }
-  async function isBlacklisted(userId: string) {
-    try { return (await ctx.database.get('ai_video_blacklist', { id: userId })).length > 0 } catch { return false }
-  }
-
-  const blacklistCmd = ctx.command('blacklist', '黑名单管理')
-  blacklistCmd.subcommand('.list').action(async ({ session }: any) => {
-    if (!session || !cfg.blacklistAdmins.includes(session.userId)) return safeSend(session, cfg.messages.noPermission)
-    const entries = await ctx.database.get('ai_video_blacklist', {})
-    if (!entries.length) return safeSend(session, cfg.messages.blacklistListEmpty)
-    return safeSend(session, cfg.messages.blacklistListTitle + '\n' + entries.map(e => e.id).join('\n'))
-  })
-  blacklistCmd.subcommand('.add <...targets:string>').action(async ({ session }: any, ...targets: string[]) => {
-    if (!session || !cfg.blacklistAdmins.includes(session.userId)) return safeSend(session, cfg.messages.noPermission)
-    const ids = targets.map(t => t.trim()).filter(Boolean)
-    const invalid = ids.filter(id => !isValidQQ(id))
-    if (invalid.length) return safeSend(session, cfg.messages.invalidUserId.replace('{targets}', invalid.join(', ')))
-    const success: string[] = [], fail: string[] = []
-    for (const id of ids) {
-      try {
-        const exist = await ctx.database.get('ai_video_blacklist', { id })
-        if (exist.length) fail.push(id)
-        else { await ctx.database.create('ai_video_blacklist', { id, createdAt: new Date() }); success.push(id) }
-      } catch { fail.push(id) }
-    }
-    if (success.length) await safeSend(session, cfg.messages.blacklistAddSuccess.replace('{targets}', success.join(', ')))
-    if (fail.length) await safeSend(session, cfg.messages.blacklistAddFail.replace('{targets}', fail.join(', ')))
-  })
-  blacklistCmd.subcommand('.remove <...targets:string>').action(async ({ session }: any, ...targets: string[]) => {
-    if (!session || !cfg.blacklistAdmins.includes(session.userId)) return safeSend(session, cfg.messages.noPermission)
-    const ids = targets.map(t => t.trim()).filter(Boolean)
-    const invalid = ids.filter(id => !isValidQQ(id))
-    if (invalid.length) return safeSend(session, cfg.messages.invalidUserId.replace('{targets}', invalid.join(', ')))
-    const success: string[] = [], fail: string[] = []
-    for (const id of ids) {
-      try {
-        const exist = await ctx.database.get('ai_video_blacklist', { id })
-        if (exist.length) { await ctx.database.remove('ai_video_blacklist', { id }); success.push(id) }
-        else fail.push(id)
-      } catch { fail.push(id) }
-    }
-    if (success.length) await safeSend(session, cfg.messages.blacklistRemoveSuccess.replace('{targets}', success.join(', ')))
-    if (fail.length) await safeSend(session, cfg.messages.blacklistRemoveFail.replace('{targets}', fail.join(', ')))
-  })
 }
